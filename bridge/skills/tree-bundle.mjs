@@ -32,7 +32,26 @@ const SECRET_RULES = [
 const SCRIPT_EXT_RE = /\.(?:sh|bash|zsh|py|mjs|cjs|js|ts|ps1|bat|cmd|rb|pl)$/i;
 
 export function defaultSkillTreePath() {
+  if (process.env.SCOPE_STATE_DIR) {
+    return path.join(path.resolve(process.env.SCOPE_STATE_DIR), "skill-tree.json");
+  }
   return path.join(os.homedir(), ".local", "state", "scope", "skill-tree.json");
+}
+
+const treeWriteQueues = new Map();
+
+export function withSkillTreeLock(treeFilePath, task) {
+  const key = path.resolve(treeFilePath || defaultSkillTreePath());
+  const prev = treeWriteQueues.get(key) || Promise.resolve();
+  const next = prev.then(task, task);
+  const settled = next.catch(() => {});
+  treeWriteQueues.set(key, settled);
+  settled.finally(() => {
+    if (treeWriteQueues.get(key) === settled) {
+      treeWriteQueues.delete(key);
+    }
+  });
+  return next;
 }
 
 export function createDefaultSkillTree() {
@@ -52,6 +71,16 @@ export function normalizeBranchId(raw) {
     .replace(/^-+|-+$/g, "")
     .slice(0, 48);
   return SAFE_BRANCH_ID_RE.test(clean) ? clean : "";
+}
+
+export function deriveBranchId(rawId, rawLabel = "") {
+  const candidate = String(rawId || rawLabel || "").trim();
+  if (!candidate) return "";
+  const lowered = candidate.toLowerCase();
+  if (lowered === "root" || lowered === "uncategorized") return lowered;
+  const ascii = normalizeBranchId(candidate);
+  if (ascii) return ascii;
+  return `branch-${sha256Text(lowered).slice(0, 8)}`;
 }
 
 export function isScriptRelPath(relPath) {
@@ -190,7 +219,17 @@ export async function writeSkillTree(tree, treeFilePath = defaultSkillTreePath()
     encoding: "utf8",
     mode: 0o644,
   });
-  await fs.rename(tmpPath, treeFilePath);
+  try {
+    await fs.rename(tmpPath, treeFilePath);
+  } catch (err) {
+    if (err && (err.code === "EPERM" || err.code === "EACCES")) {
+      await fs.copyFile(tmpPath, treeFilePath);
+      await fs.rm(tmpPath, { force: true }).catch(() => {});
+    } else {
+      await fs.rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
   return normalized;
 }
 
@@ -267,11 +306,14 @@ export function buildSkillBundle({
   }
 
   const normTree = normalizeSkillTree(tree);
+  const protectedIds = new Set(
+    normTree.branches.filter((b) => b.protected).map((b) => b.id),
+  );
   const usedBranchIds = new Set();
   const assignments = {};
   for (const s of normalizedSkills) {
     const bid = normTree.assignments[s.slug];
-    if (bid) {
+    if (bid && !protectedIds.has(bid)) {
       assignments[s.slug] = bid;
       usedBranchIds.add(bid);
     }
@@ -425,12 +467,43 @@ export function decodeSkillShareCode(code) {
   return validateSkillBundle(parsed);
 }
 
-export async function resolveSkillBundleInput(payload, { fetchImpl = globalThis.fetch } = {}) {
+const RAW_GIST_URL_RE =
+  /^https:\/\/gist\.githubusercontent\.com\/[A-Za-z0-9._-]+\/[a-f0-9]{8,64}\/raw\/[^\s?#]+$/i;
+
+async function readBoundedResponseText(resp, maxBytes = MAX_DECOMPRESSED_BUNDLE_BYTES) {
+  const declared = Number(resp.headers?.get?.("content-length") || 0);
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new Error("Gist 内容超过 5 MiB 大小限制 (Gist content exceeds the 5 MiB size limit)");
+  }
+  if (resp.body && typeof resp.body[Symbol.asyncIterator] === "function") {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of resp.body) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        throw new Error("Gist 内容超过 5 MiB 大小限制 (Gist content exceeds the 5 MiB size limit)");
+      }
+      chunks.push(buf);
+    }
+    return Buffer.concat(chunks).toString("utf8");
+  }
+  const bodyText = await resp.text();
+  if (Buffer.byteLength(bodyText, "utf8") > maxBytes) {
+    throw new Error("Gist 内容超过 5 MiB 大小限制 (Gist content exceeds the 5 MiB size limit)");
+  }
+  return bodyText;
+}
+
+export async function resolveSkillBundleInput(
+  payload,
+  { fetchImpl = globalThis.fetch, allowRemote = true } = {},
+) {
   if (payload && typeof payload === "object" && !Array.isArray(payload)) {
     return validateSkillBundle(payload);
   }
   const text = String(payload || "").trim();
-  if (!text) throw new Error("Provide a scope-st1: share code, JSON skill bundle, or GitHub Gist URL");
+  if (!text) throw new Error("请提供 scope-st1: 分享码、JSON 技能包或 GitHub Gist 链接 (Provide a scope-st1: share code, JSON skill bundle, or GitHub Gist URL)");
 
   if (text.startsWith(SHARE_CODE_PREFIX)) {
     return decodeSkillShareCode(text);
@@ -440,34 +513,33 @@ export async function resolveSkillBundleInput(payload, { fetchImpl = globalThis.
     try {
       parsed = JSON.parse(text);
     } catch {
-      throw new Error("Pasted JSON is invalid");
+      throw new Error("粘贴的 JSON 格式无效 (Pasted JSON is invalid)");
     }
     return validateSkillBundle(parsed);
   }
 
-  // Support GitHub Gist URL or gist:<id> with strict host allowlist (SSRF guard)
+  // Support GitHub Gist URL or gist:<id> with strict host allowlist & single-hop SSRF guard
   const gistIdMatch =
     text.match(/^gist:([a-f0-9]{8,64})$/i) ||
     text.match(/^https:\/\/gist\.github\.com\/(?:[^/\s]+\/)?([a-f0-9]{8,64})(?:[/?#].*)?$/i);
-  const rawGistMatch = text.match(
-    /^https:\/\/gist\.githubusercontent\.com\/[A-Za-z0-9._-]+\/[a-f0-9]{8,64}\/raw\/.+$/i,
-  );
+  const rawGistMatch = !text.includes("..") ? text.match(RAW_GIST_URL_RE) : null;
 
   if (gistIdMatch || rawGistMatch) {
+    if (!allowRemote) {
+      throw new Error("拒绝嵌套或循环的远程 Gist 引用 (Nested remote Gist references are not allowed)");
+    }
     if (typeof fetchImpl !== "function") {
-      throw new Error("Network fetch is unavailable in this environment");
+      throw new Error("当前环境不支持网络拉取 (Network fetch is unavailable)");
     }
     if (rawGistMatch) {
       const resp = await fetchImpl(text, {
         headers: { accept: "application/json, text/plain" },
+        redirect: "error",
         signal: AbortSignal.timeout(15_000),
       });
-      if (!resp.ok) throw new Error(`Failed to fetch Gist (HTTP ${resp.status})`);
-      const bodyText = await resp.text();
-      if (Buffer.byteLength(bodyText, "utf8") > MAX_DECOMPRESSED_BUNDLE_BYTES) {
-        throw new Error("Gist content exceeds the 5 MiB size limit");
-      }
-      return resolveSkillBundleInput(bodyText, { fetchImpl });
+      if (!resp.ok) throw new Error(`拉取 Gist 失败 (Failed to fetch Gist, HTTP ${resp.status})`);
+      const bodyText = await readBoundedResponseText(resp);
+      return resolveSkillBundleInput(bodyText, { fetchImpl, allowRemote: false });
     }
     const gistId = gistIdMatch[1];
     const resp = await fetchImpl(`https://api.github.com/gists/${gistId}`, {
@@ -475,22 +547,40 @@ export async function resolveSkillBundleInput(payload, { fetchImpl = globalThis.
         accept: "application/vnd.github+json",
         "user-agent": "scope-skill-bundle",
       },
+      redirect: "error",
       signal: AbortSignal.timeout(15_000),
     });
-    if (!resp.ok) throw new Error(`Failed to fetch GitHub Gist (HTTP ${resp.status})`);
+    if (!resp.ok) throw new Error(`拉取 GitHub Gist 失败 (Failed to fetch GitHub Gist, HTTP ${resp.status})`);
     const gist = await resp.json();
     const files = Object.values(gist?.files || {});
     const candidate =
       files.find((f) => /\.json$/i.test(f?.filename || "")) ||
       files.find((f) => typeof f?.content === "string" && f.content.trim().startsWith(SHARE_CODE_PREFIX)) ||
       files[0];
-    if (!candidate?.content) {
-      throw new Error("No skill bundle content found in Gist");
+    if (!candidate) {
+      throw new Error("Gist 中未找到技能包内容 (No skill bundle content found in Gist)");
     }
-    return resolveSkillBundleInput(candidate.content, { fetchImpl });
+    if (candidate.truncated) {
+      const rawUrl = String(candidate.raw_url || "").trim();
+      if (!rawUrl || rawUrl.includes("..") || !RAW_GIST_URL_RE.test(rawUrl)) {
+        throw new Error("Gist 文件过大被截断且无安全 raw_url，请直接下载 JSON 导入 (Truncated Gist without valid raw_url)");
+      }
+      const rawResp = await fetchImpl(rawUrl, {
+        headers: { accept: "application/json, text/plain" },
+        redirect: "error",
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!rawResp.ok) throw new Error(`拉取 Gist 原始文件失败 (HTTP ${rawResp.status})`);
+      const fullText = await readBoundedResponseText(rawResp);
+      return resolveSkillBundleInput(fullText, { fetchImpl, allowRemote: false });
+    }
+    if (!candidate.content) {
+      throw new Error("Gist 中未找到技能包内容 (No skill bundle content found in Gist)");
+    }
+    return resolveSkillBundleInput(candidate.content, { fetchImpl, allowRemote: false });
   }
 
-  throw new Error("Unrecognized bundle input: expected a scope-st1: share code, .scope-skills.json, or GitHub Gist URL");
+  throw new Error("无法识别的技能包输入：请提供 scope-st1: 分享码、.scope-skills.json 或 GitHub Gist 链接 (Unrecognized bundle input)");
 }
 
 function pickRenamedSlug(baseSlug, takenSet) {

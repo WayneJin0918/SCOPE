@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import http from "node:http";
 import test from "node:test";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { LOCAL_HOST } from "../lib/execution-host.js";
+import { jsonResponse, readJsonBody, requestHandler } from "../bridge/http.mjs";
 import {
   SHARE_CODE_PREFIX,
   analyzeBundleImport,
@@ -207,6 +209,12 @@ test("end-to-end Skill Tree mutate + export share code + dry-run preview + impor
       /protected guardrails/,
     );
 
+    // Refuses bulk-exporting protected guardrails branch
+    await assert.rejects(
+      () => svc.exportSkillBundle({ host: LOCAL_HOST, branchId: "guardrails" }),
+      /Protected guardrails branch cannot be bulk-exported/,
+    );
+
     // 3. Export branch -> generates scope-st1: share code
     const exported = await svc.exportSkillBundle({
       host: LOCAL_HOST,
@@ -276,6 +284,193 @@ test("end-to-end Skill Tree mutate + export share code + dry-run preview + impor
     assert.equal(handled, true);
     assert.equal(routeStatus, 200);
     assert.equal(routeBody.tree.assignments["triage-oom-2"], "gpu-ops");
+  } finally {
+    if (origHome === undefined) delete process.env.HOME;
+    else process.env.HOME = origHome;
+    if (origUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = origUserProfile;
+    await rm(fakeHome, { recursive: true, force: true });
+  }
+});
+
+test("resolveSkillBundleInput blocks circular/nested Gist recursion and handles truncated Gists safely", async () => {
+  let fetches = 0;
+  await assert.rejects(
+    () =>
+      resolveSkillBundleInput("gist:0123456789abcdef", {
+        fetchImpl: async () => {
+          fetches += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              files: { "ptr.txt": { filename: "ptr.txt", content: "gist:0123456789abcdef" } },
+            }),
+          };
+        },
+      }),
+    /Nested remote Gist references/,
+  );
+  assert.equal(fetches, 1);
+
+  const bundle = buildSkillBundle({
+    skills: [{ slug: "trunc-skill", skillMd: "---\nname: trunc-skill\n---\nFull body\n", extraFiles: {} }],
+  });
+  const rawUrl = "https://gist.githubusercontent.com/alice/0123456789abcdef/raw/bundle.scope-skills.json";
+  const resolved = await resolveSkillBundleInput("https://gist.github.com/alice/0123456789abcdef", {
+    fetchImpl: async (url, opts) => {
+      assert.equal(opts?.redirect, "error");
+      if (url === "https://api.github.com/gists/0123456789abcdef") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            files: {
+              "bundle.scope-skills.json": {
+                filename: "bundle.scope-skills.json",
+                truncated: true,
+                raw_url: rawUrl,
+                content: "{truncated",
+              },
+            },
+          }),
+        };
+      }
+      assert.equal(url, rawUrl);
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify(bundle),
+      };
+    },
+  });
+  assert.equal(resolved.skills[0].slug, "trunc-skill");
+});
+
+test("hardened import & tree edge cases: empty selectedSlugs, host write failures, Chinese branches, child-before-parent merge, serialized locks, and >256KB HTTP JSON import", async () => {
+  const fakeHome = await mkdtemp(path.join(tmpdir(), "scope-bundle-hardening-"));
+  const treeFile = path.join(fakeHome, ".scope", "skill-tree.json");
+  const origHome = process.env.HOME;
+  const origUserProfile = process.env.USERPROFILE;
+  try {
+    process.env.HOME = fakeHome;
+    process.env.USERPROFILE = fakeHome;
+
+    const svc = createSkillsService({
+      getSnapshot: () => ({
+        hosts: [
+          { alias: LOCAL_HOST, reachable: true },
+          { alias: "remote-fail", reachable: true },
+        ],
+      }),
+      runSshCommand: async () => ({ code: 1, stdout: "", stderr: "Permission denied" }),
+      treeFilePath: treeFile,
+    });
+
+    // 1. Pure Chinese branch label creates deterministic valid slug and serializes concurrent mutations
+    const [r1, r2] = await Promise.all([
+      svc.mutateSkillTree({ op: "upsert_branch", id: "论文写作", label: "论文写作", parent: "root" }),
+      svc.mutateSkillTree({ op: "upsert_branch", id: "算力排障", label: "算力排障", parent: "workflows" }),
+    ]);
+    const finalTree = r2.tree || r1.tree;
+    const cnBranch = finalTree.branches.find((b) => b.label === "论文写作");
+    const opsBranch = finalTree.branches.find((b) => b.label === "算力排障");
+    assert.ok(cnBranch && /^branch-[0-9a-f]{8}$/.test(cnBranch.id));
+    assert.ok(opsBranch && opsBranch.parent === "workflows");
+
+    const smallBundle = buildSkillBundle({
+      skills: [
+        { slug: "alpha-skill", skillMd: "---\nname: alpha-skill\n---\nAlpha\n", extraFiles: {} },
+        { slug: "beta-skill", skillMd: "---\nname: beta-skill\n---\nBeta\n", extraFiles: {} },
+      ],
+    });
+
+    // 2. Explicit empty selectedSlugs: [] imports 0 skills (never falls back to importing all)
+    const emptyRes = await svc.importSkillBundle({
+      host: LOCAL_HOST,
+      payload: smallBundle,
+      targets: ["agents"],
+      selectedSlugs: [],
+    });
+    assert.equal(emptyRes.importedCount, 0);
+
+    // 3. When all target hosts fail to write, importedCount is 0 and failedCount / hostErrors report failure
+    const failRes = await svc.importSkillBundle({
+      host: LOCAL_HOST,
+      targetHosts: ["remote-fail"],
+      payload: smallBundle,
+      targets: ["agents"],
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.importedCount, 0);
+    assert.equal(failRes.failedCount, 2);
+    assert.ok(failRes.hostErrors.some((msg) => msg.includes("Permission denied")));
+
+    // 4. Child-before-parent branch order in bundle.tree.branches preserves parent hierarchy on mergeTree
+    const orderedBundle = {
+      schema: "scope.skill_tree.v1",
+      title: "Nested Order Test",
+      tree: {
+        branches: [
+          { id: "child-br", label: "Child", parent: "parent-br" },
+          { id: "parent-br", label: "Parent", parent: "workflows" },
+        ],
+        assignments: { "nested-skill": "child-br" },
+      },
+      skills: [{ slug: "nested-skill", skillMd: "---\nname: nested-skill\n---\nNested\n", extraFiles: {} }],
+    };
+    const mergedRes = await svc.importSkillBundle({
+      host: LOCAL_HOST,
+      payload: orderedBundle,
+      targets: ["agents"],
+      mergeTree: true,
+    });
+    assert.equal(mergedRes.importedCount, 1);
+    assert.equal(
+      mergedRes.tree.branches.find((b) => b.id === "child-br")?.parent,
+      "parent-br",
+    );
+    assert.equal(
+      mergedRes.tree.branches.find((b) => b.id === "parent-br")?.parent,
+      "workflows",
+    );
+
+    // 5. >256 KB uncompressed JSON bundle succeeds over real HTTP route (/api/skills/bundle/import)
+    const bigSkills = Array.from({ length: 12 }, (_, idx) => ({
+      slug: `large-doc-${idx + 1}`,
+      skillMd:
+        `---\nname: large-doc-${idx + 1}\n---\n` +
+        "Detailed reference line for portable skill bundle verification.\n".repeat(450),
+      extraFiles: {},
+    }));
+    const bigBundle = buildSkillBundle({ skills: bigSkills });
+    const rawBody = JSON.stringify({ host: LOCAL_HOST, payload: bigBundle, dryRun: true });
+    assert.ok(Buffer.byteLength(rawBody, "utf8") > 300_000);
+
+    const route = skillsRoutes(svc, { readJsonBody, jsonResponse });
+    const srv = http.createServer(
+      requestHandler(
+        async (req, res, url) => {
+          if (!(await route(req, res, url))) jsonResponse(res, 404, { error: "not found" });
+        },
+        { host: "127.0.0.1", trustedOrigins: new Set() },
+      ),
+    );
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    try {
+      const port = srv.address().port;
+      const resp = await fetch(`http://127.0.0.1:${port}/api/skills/bundle/import`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: rawBody,
+      });
+      assert.equal(resp.status, 200);
+      const data = await resp.json();
+      assert.equal(data.preview.totalSkills, 12);
+    } finally {
+      srv.closeAllConnections?.();
+      await new Promise((resolve) => srv.close(resolve));
+    }
   } finally {
     if (origHome === undefined) delete process.env.HOME;
     else process.env.HOME = origHome;

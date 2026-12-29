@@ -23,7 +23,9 @@ export function skillsRoutes(service, { readJsonBody, jsonResponse }) {
         jsonResponse(response, 405, { error: "不支持的请求方法" });
         return true;
       }
-      const body = await readJsonBody(request);
+      const maxBytes =
+        url.pathname === "/api/skills/bundle/import" ? 6 * 1024 * 1024 : 256_000;
+      const body = await readJsonBody(request, { maxBytes });
       if (url.pathname === "/api/skills/convert") {
         jsonResponse(response, 200, service.convertSkill(body));
       } else if (url.pathname === "/api/skills/install") {
@@ -42,7 +44,7 @@ export function skillsRoutes(service, { readJsonBody, jsonResponse }) {
         jsonResponse(response, 404, { error: "Skills 接口不存在" });
       }
     } catch (error) {
-      jsonResponse(response, 400, { error: error.message });
+      jsonResponse(response, error?.statusCode || 400, { error: error.message });
     }
     return true;
   };
